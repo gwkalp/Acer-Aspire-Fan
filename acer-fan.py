@@ -19,16 +19,12 @@ APP_ID = "io.github.acerfan"
 FAN_SPEED = "/sys/devices/platform/acer-wmi/nitro_sense/fan_speed"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "acer-fan", "mode")
 
-# (id, etiket, cpu%, gpu%, açıklama)  0,0 = BIOS otomatik kontrolü
-MODES = [
-    ("auto", "Otomatik", 0, 0, "Fanı BIOS yönetir. Günlük kullanım için."),
-    ("balanced", "Dengeli", 50, 50, "Sabit %50. Hafif oyunlar ve uzun işler için."),
-    ("performance", "Performans", 75, 75, "Sabit %75. Çoğu oyun için iyi denge."),
-    ("max", "Maksimum", 100, 100, "Tam güç. En serin, en gürültülü."),
-]
-MODE_BY_ID = {m[0]: m for m in MODES}
+# Ayar: "auto" (BIOS yönetir) ya da 0..100 arası manuel yüzde.
+# Modülde "0,0" otomatik demek; manuel %0 için en düşük özel değer (1,1) yazılır.
+AUTO = "auto"
+OLD_PRESETS = {"balanced": 50, "performance": 75, "max": 100}  # eski config uyumu
 
-# Sabit düşük modda sıcaklık bu sınırları aşarsa geçici olarak Maksimum'a geçilir
+# Manuel modda sıcaklık bu sınırları aşarsa geçici olarak %100'e çıkılır
 SAFE_CPU_C = 92
 SAFE_GPU_C = 87
 
@@ -64,29 +60,63 @@ def nvidia_pci():
     return None
 
 
-def write_mode(mode_id):
-    _, _, cpu, gpu, _ = MODE_BY_ID[mode_id]
+def write_mode(mode):
+    """mode: AUTO ya da 0..100 tamsayı."""
+    if mode == AUTO:
+        val = "0,0"
+    else:
+        p = max(1, min(100, int(mode)))
+        val = f"{p},{p}"
     with open(FAN_SPEED, "w") as f:
-        f.write(f"{cpu},{gpu}")
+        f.write(val)
 
 
 def current_mode():
-    v = (_read(FAN_SPEED) or "").replace(" ", "")
-    for m in MODES:
-        if v == f"{m[2]},{m[3]}":
-            return m[0]
-    return None
+    """sysfs'teki değeri AUTO ya da yüzdeye çevirir; çözülemezse None."""
+    try:
+        cpu, gpu = (int(x) for x in (_read(FAN_SPEED) or "").split(","))
+    except ValueError:
+        return None
+    if cpu == 0 and gpu == 0:
+        return AUTO
+    p = max(cpu, gpu)
+    return 0 if p == 1 else p
 
 
-def save_mode(mode_id):
+def parse_mode(text):
+    if text == AUTO:
+        return AUTO
+    if text in OLD_PRESETS:
+        return OLD_PRESETS[text]
+    try:
+        return max(0, min(100, int(text)))
+    except (TypeError, ValueError):
+        return None
+
+
+def save_mode(mode):
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     with open(CONFIG, "w") as f:
-        f.write(mode_id)
+        f.write(str(mode))
 
 
 def saved_mode():
-    m = _read(CONFIG)
-    return m if m in MODE_BY_ID else "auto"
+    m = parse_mode(_read(CONFIG))
+    return AUTO if m is None else m
+
+
+MANUAL_CONFIG = os.path.join(os.path.dirname(CONFIG), "manual")
+
+
+def save_manual(p):
+    os.makedirs(os.path.dirname(MANUAL_CONFIG), exist_ok=True)
+    with open(MANUAL_CONFIG, "w") as f:
+        f.write(str(p))
+
+
+def saved_manual():
+    m = parse_mode(_read(MANUAL_CONFIG))
+    return m if isinstance(m, int) else 50
 
 
 # ---------- arayüz ----------
@@ -99,6 +129,7 @@ CSS = b"""
 .hot { color: var(--warning-color, @warning_color); }
 .critical { color: var(--error-color, @error_color); }
 .mode-desc { opacity: .7; }
+.pct { font-size: 22px; font-weight: 800; font-feature-settings: "tnum"; min-width: 64px; }
 """
 
 
@@ -143,8 +174,8 @@ class Window(Adw.ApplicationWindow):
         self.nv = nvidia_pci()
         self.gpu_temp = None
         self.gpu_busy = False
-        self.guard_active = False
         self._syncing = False
+        self._pending = None
 
         self.toasts = Adw.ToastOverlay()
         view = Adw.ToolbarView()
@@ -170,10 +201,23 @@ class Window(Adw.ApplicationWindow):
 
         page.append(Gtk.Label(label="Mod", xalign=0, css_classes=["heading"], margin_top=6))
         self.toggles = Adw.ToggleGroup(homogeneous=True, css_classes=["round"])
-        for mid, label, *_ in MODES:
-            self.toggles.add(Adw.Toggle(name=mid, label=label))
+        self.toggles.add(Adw.Toggle(name="auto", label="Otomatik"))
+        self.toggles.add(Adw.Toggle(name="manual", label="Manuel"))
         self.toggles.connect("notify::active-name", self.on_toggle)
         page.append(self.toggles)
+
+        self.manual_box = Gtk.Box(spacing=12)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+        self.scale.set_hexpand(True)
+        self.scale.set_draw_value(False)
+        for mark in (0, 25, 50, 75, 100):
+            self.scale.add_mark(mark, Gtk.PositionType.BOTTOM, f"{mark}")
+        self.scale.connect("value-changed", self.on_scale)
+        self.pct = Gtk.Label(label="0%", css_classes=["pct"], xalign=1)
+        self.manual_box.append(self.scale)
+        self.manual_box.append(self.pct)
+        page.append(self.manual_box)
+
         self.desc = Gtk.Label(xalign=0, wrap=True, css_classes=["mode-desc"])
         page.append(self.desc)
 
@@ -184,7 +228,7 @@ class Window(Adw.ApplicationWindow):
         self.set_content(self.toasts)
 
         self.check_access()
-        self.sync_toggle(current_mode())
+        self.sync_ui(current_mode())
         self.refresh()
         GLib.timeout_add(1500, self.refresh)
         GLib.timeout_add(3000, self.poll_gpu)
@@ -195,38 +239,85 @@ class Window(Adw.ApplicationWindow):
         if not os.path.exists(FAN_SPEED):
             self.banner.set_title("linuwu_sense modülü yüklü değil. kur.sh'i çalıştır.")
             self.banner.set_revealed(True)
-            self.toggles.set_sensitive(False)
+            self.set_controls(False)
         elif not os.access(FAN_SPEED, os.W_OK):
             self.banner.set_title("Fan ayarına yazma izni yok. Oturumu kapatıp aç.")
             self.banner.set_revealed(True)
-            self.toggles.set_sensitive(False)
+            self.set_controls(False)
         else:
             self.banner.set_revealed(False)
-            self.toggles.set_sensitive(True)
+            self.set_controls(True)
 
-    def sync_toggle(self, mid):
+    def set_controls(self, ok):
+        self.toggles.set_sensitive(ok)
+        self.scale.set_sensitive(ok)
+
+    def describe(self, mode):
+        if mode == AUTO:
+            return "Fanı BIOS yönetir. Günlük kullanım için."
+        if mode == 0:
+            return "En sessiz. Fan BIOS'un izin verdiği en düşük devire iner."
+        if mode == 100:
+            return "Tam güç. En serin, en gürültülü."
+        return f"Fanlar sabit %{mode} hızda döner."
+
+    def sync_ui(self, mode):
         self._syncing = True
-        if mid:
-            self.toggles.set_active_name(mid)
-            self.desc.set_label(MODE_BY_ID[mid][4])
-        else:
+        if mode is None:
             self.desc.set_label("Özel ayar (uygulama dışından değiştirilmiş).")
+        elif mode == AUTO:
+            self.toggles.set_active_name("auto")
+            self.scale.set_value(saved_manual())
+            self.desc.set_label(self.describe(AUTO))
+        else:
+            self.toggles.set_active_name("manual")
+            self.scale.set_value(mode)
+            self.desc.set_label(self.describe(mode))
+        self.pct.set_label(f"{int(self.scale.get_value())}%")
+        self.manual_box.set_visible(self.toggles.get_active_name() == "manual")
         self._syncing = False
+
+    def apply(self, mode):
+        try:
+            write_mode(mode)
+            save_mode(mode)
+            if mode != AUTO:
+                save_manual(mode)
+            self.desc.set_label(self.describe(mode))
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast(title=f"Yazılamadı: {e.strerror}"))
+            self.sync_ui(current_mode())
+
+    def manual_value(self):
+        return int(round(self.scale.get_value()))
 
     def on_toggle(self, group, _pspec):
         if self._syncing:
             return
-        mid = group.get_active_name()
-        if not mid:
+        name = group.get_active_name()
+        if not name:
             return
-        try:
-            write_mode(mid)
-            save_mode(mid)
-            self.guard_active = False
-            self.desc.set_label(MODE_BY_ID[mid][4])
-        except OSError as e:
-            self.toasts.add_toast(Adw.Toast(title=f"Yazılamadı: {e.strerror}"))
-            self.sync_toggle(current_mode())
+        self.manual_box.set_visible(name == "manual")
+        self.apply(AUTO if name == "auto" else self.manual_value())
+
+    def on_scale(self, scale):
+        v = self.manual_value()
+        self.pct.set_label(f"{v}%")
+        if self._syncing:
+            return
+        # Kaydırırken her adımda değil, durunca yaz; 0'a inince beklemeden yaz
+        if self._pending:
+            GLib.source_remove(self._pending)
+            self._pending = None
+        if v == 0:
+            self.apply(0)
+        else:
+            self._pending = GLib.timeout_add(120, self._flush)
+
+    def _flush(self):
+        self._pending = None
+        self.apply(self.manual_value())
+        return False
 
     def refresh(self):
         a = self.acer
@@ -242,18 +333,18 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def safety_guard(self, cpu, gpu):
-        mid = self.toggles.get_active_name()
-        if mid in ("auto", "max") or not self.toggles.get_sensitive():
+        if self.toggles.get_active_name() != "manual" or not self.toggles.get_sensitive():
+            return
+        if self.manual_value() >= 100:
             return
         if (cpu or 0) >= SAFE_CPU_C or (gpu or 0) >= SAFE_GPU_C:
             try:
-                write_mode("max")
+                write_mode(100)
             except OSError:
                 return
-            self.guard_active = True
-            self.sync_toggle("max")
+            self.sync_ui(100)
             self.toasts.add_toast(Adw.Toast(
-                title="Sıcaklık çok yükseldi, güvenlik için Maksimum'a geçildi", timeout=6))
+                title="Sıcaklık çok yükseldi, güvenlik için %100'e çıkıldı", timeout=6))
 
     def poll_gpu(self):
         # GPU uykudaysa uyandırmamak için nvidia-smi çağırma

@@ -10,10 +10,10 @@ Aspire 7'de BIOS oyun sırasında fanları yeterince hızlandırmıyor ve Linux'
 
 ## Özellikler
 
-- **Modlar:** Otomatik (fanı BIOS yönetir), Dengeli (%50), Performans (%75), Maksimum (%100)
+- **Modlar:** Otomatik (fanı BIOS yönetir) ve Manuel (slider ile %0–100). Slider %0'a çekilince fan BIOS'un izin verdiği en düşük devire hemen geçer.
 - **Canlı göstergeler:** CPU ve GPU fanının RPM'i, CPU ve GPU sıcaklığı
 - NVIDIA GPU uykudayken uyandırılmaz, sıcaklığı sadece GPU zaten çalışırken okunur
-- **Güvenlik:** Dengeli ya da Performans modunda CPU ≥ 92°C veya GPU ≥ 87°C olursa Maksimum'a geçer (uygulama açıkken)
+- **Güvenlik:** Manuel modda CPU ≥ 92°C veya GPU ≥ 87°C olursa %100'e çıkar (uygulama açıkken)
 - Son seçilen mod oturum açılışında yeniden uygulanır
 - Fan değiştirmek için şifre gerekmez (`acerfan` grubu)
 - DKMS: kernel güncellenince modül otomatik olarak yeniden derlenir
@@ -71,13 +71,14 @@ F=/sys/devices/platform/acer-wmi/nitro_sense/fan_speed
 cat $F                # mevcut ayar (CPU,GPU)
 echo 100,100 > $F     # ikisi de tam hız
 echo 0,0 > $F         # otomatiğe dön
-acer-fan --apply      # kaydedilmiş modu uygula
+acer-fan --apply      # kaydedilmiş modu uygula (auto ya da 0-100)
 ```
 
 ## Bilinen sınırlamalar
 
 - Performans profili (`platform_profile`) Aspire'ın BIOS'unda desteklenmiyor, `dmesg`'de `Platform profile setup failed (-5)` görünmesi normal.
-- %50 ve %75 gibi ara değerlerin her BIOS'ta işe yaradığı doğrulanmadı. Mod değiştirince RPM değişmiyorsa issue aç.
+- Fan tamamen durdurulamıyor: modülde `0,0` otomatik demek, manuel %0 için `1,1` yazılır ve BIOS fanı ~3000 RPM'in altına indirmiyor.
+- Hız düşürülürken BIOS fanı birkaç saniyede kademeli yavaşlatır, artırırken anında hızlanır.
 - Fan ayarı, BIOS tarafından ek bir koruma olmadan uygulanır. Uygulamanın sıcaklık koruması sadece uygulama açıkken çalışır.
 
 **Kendi sorumluluğunda kullan.** Bu araç resmi olarak desteklenmeyen bir donanımda üreticinin arayüzünü kullanıyor.
