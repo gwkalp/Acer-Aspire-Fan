@@ -18,7 +18,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 APP_ID = "io.github.acerfan"
 FAN_SPEED = "/sys/devices/platform/acer-wmi/nitro_sense/fan_speed"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "acer-fan", "mode")
-
+# ---------- BIOSUN YONETMESI BUTUN ISI BOZDU BRO YA ----------
 # Ayar: "auto" (BIOS yönetir) ya da 0..100 arası manuel yüzde.
 # Modülde "0,0" otomatik demek; manuel %0 için en düşük özel değer (1,1) yazılır.
 AUTO = "auto"
